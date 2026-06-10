@@ -8,10 +8,76 @@ Creates ./demo_pdfs/*.pdf relative to current working directory.
 from __future__ import annotations
 
 import io
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import fitz  # PyMuPDF
+
+# ---------------------------------------------------------------------------
+# Vietnamese font discovery — PyMuPDF's built-in helv/hebo can't render
+# diacritics. We pick a system Unicode font once at import time and embed
+# it on every text call via _vn() / _vn_bold(). Once embedded the PDF is
+# portable, the source-machine font no longer matters.
+# ---------------------------------------------------------------------------
+_FONT_CANDIDATES_REG = [
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",         # macOS
+    "/Library/Fonts/Arial Unicode.ttf",                              # macOS legacy
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",          # Debian fonts-noto-core
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",              # Debian fonts-dejavu-core
+    "/Library/Fonts/Microsoft/Arial Unicode.ttf",
+]
+_FONT_CANDIDATES_BOLD = [
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",         # macOS — bold via fontfile inferred from same file
+    "/Library/Fonts/Arial Unicode.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+]
+
+def _first_existing(paths: list[str]) -> str | None:
+    for p in paths:
+        if os.path.exists(p):
+            return p
+    return None
+
+VN_FONT_REG = _first_existing(_FONT_CANDIDATES_REG)
+VN_FONT_BOLD = _first_existing(_FONT_CANDIDATES_BOLD) or VN_FONT_REG
+
+
+# ---------------------------------------------------------------------------
+# Monkey-patch fitz.Document.save → auto-call subset_fonts() first.
+# Without this Arial Unicode (~25MB) is embedded in full per PDF; with subset
+# only the glyphs actually used are kept (~30-50KB per file).
+# ---------------------------------------------------------------------------
+_original_fitz_save = fitz.Document.save
+
+def _save_with_subset(self, *args, **kwargs):
+    try:
+        self.subset_fonts()
+    except Exception:
+        pass  # noop on docs without embedded fonts or unsupported pdf flavor
+    return _original_fitz_save(self, *args, **kwargs)
+
+fitz.Document.save = _save_with_subset
+
+
+def _vn(page: fitz.Page, x: float, y: float, s: str, size: int = 11, bold: bool = False) -> None:
+    """Vietnamese-aware text insertion. Embeds Unicode font on first use per page."""
+    fontfile = VN_FONT_BOLD if bold else VN_FONT_REG
+    if fontfile:
+        fontname = f"vnb_{abs(hash(fontfile)) % 10000}" if bold else f"vnr_{abs(hash(fontfile)) % 10000}"
+        page.insert_text(
+            fitz.Point(x, y), s,
+            fontfile=fontfile, fontname=fontname,
+            fontsize=size, color=(0, 0, 0),
+        )
+    else:
+        # Fallback: no Vietnamese font available, use built-in helv (ASCII-only)
+        page.insert_text(
+            fitz.Point(x, y), s,
+            fontname="hebo" if bold else "helv",
+            fontsize=size, color=(0, 0, 0),
+        )
 
 # ---------------------------------------------------------------------------
 # Expected verdicts — consumed by test_pipeline.py
@@ -28,6 +94,22 @@ LABELS: dict[str, str] = {
     "forged_backdated.pdf": "high_risk",
     "forged_multiple_revisions.pdf": "high_risk",
 }
+
+# Merge labels from extension batches at module import time so test_pipeline
+# can see the full 40-PDF dataset without having to run main() first.
+def _merge_extension_labels() -> None:
+    for mod_name in (
+        "tests.gen_demo_pdfs_unc",
+        "tests.gen_demo_pdfs_other",
+        "tests.gen_demo_pdfs_forged_meta",
+        "tests.gen_demo_pdfs_forged_advanced",
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=["LABELS_EXTRA"])
+            extra = getattr(mod, "LABELS_EXTRA", {})
+            LABELS.update(extra)
+        except ImportError:
+            pass  # extension not present yet
 
 OUT_DIR = Path("demo_pdfs")
 
@@ -536,11 +618,39 @@ def main() -> None:
         OUT_DIR / "forged_multiple_revisions.pdf",
     )
 
+    # Extension batches — 30 additional Vietnamese demo PDFs.
+    try:
+        from tests.gen_demo_pdfs_unc import ALL_GENERATORS as UNC_GENS, LABELS_EXTRA as UNC_LABELS
+        from tests.gen_demo_pdfs_other import ALL_GENERATORS as OTHER_GENS, LABELS_EXTRA as OTHER_LABELS
+        from tests.gen_demo_pdfs_forged_meta import ALL_GENERATORS as FM_GENS, LABELS_EXTRA as FM_LABELS
+        from tests.gen_demo_pdfs_forged_advanced import ALL_GENERATORS as FA_GENS, LABELS_EXTRA as FA_LABELS
+
+        for fname, fn in (*UNC_GENS, *OTHER_GENS, *FM_GENS, *FA_GENS):
+            try:
+                fn(OUT_DIR / fname)
+            except Exception as exc:
+                print(f"  ⚠️ {fname} failed: {exc}")
+
+        # Merge labels into global LABELS for test_pipeline.py
+        LABELS.update(UNC_LABELS)
+        LABELS.update(OTHER_LABELS)
+        LABELS.update(FM_LABELS)
+        LABELS.update(FA_LABELS)
+    except ImportError as exc:
+        print(f"⚠️ Extension batches not loaded: {exc}")
+
     print(f"Generated {len(LABELS)} demo PDFs in {OUT_DIR.resolve()}")
     for name, verdict in LABELS.items():
         path = OUT_DIR / name
         size_kb = path.stat().st_size / 1024 if path.exists() else 0
-        print(f"  {name:38s} -> {verdict:9s}  ({size_kb:6.1f} KB)")
+        marker = "✓" if path.exists() else "✗"
+        print(f"  {marker} {name:42s} -> {verdict:14s}  ({size_kb:6.1f} KB)")
+
+
+# Merge extension batch LABELS_EXTRA into LABELS at module load time.
+# Called LAST (after all helpers are defined) so circular imports from
+# tests.gen_demo_pdfs_unc etc. resolve cleanly.
+_merge_extension_labels()
 
 
 if __name__ == "__main__":
